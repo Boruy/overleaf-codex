@@ -4,9 +4,8 @@ from collections import deque
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
-import ntpath
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from queue import Empty, Queue
 import re
 import subprocess
@@ -15,11 +14,12 @@ from threading import Thread
 from time import monotonic
 from uuid import uuid4
 
+from overleaf_codex_desktop import DesktopProjects, NativeError, workspace_key
 from overleaf_codex_transfer import IMAGE_SUFFIXES, TurnFiles
 
 
 STOP_REASON = "OVERLEAF_CONTEXT_PRESERVED"
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_REASONING_CHARS = 12000
 MAX_MEMORY_NOTE_CHARS = 2000
@@ -88,20 +88,8 @@ TOOL_PROGRESS = {
 }
 
 
-class NativeError(Exception):
-    def __init__(self, message, status=502):
-        super().__init__(message)
-        self.status = status
-
-
 def toml_string(value):
     return json.dumps(str(value), ensure_ascii=False)
-
-
-def workspace_key(path):
-    if PureWindowsPath(path).is_absolute():
-        return ntpath.normcase(ntpath.normpath(path))
-    return os.path.normpath(path)
 
 
 class CodexProjectMemory:
@@ -300,8 +288,9 @@ class AppServer:
             message = self.receive(deadline)
             if message.get("id") == sequence and "method" not in message:
                 if "error" in message:
-                    detail = str(message["error"].get("message", "请求失败。"))
-                    raise NativeError("Codex " + method + "：" + detail)
+                    error = message["error"]
+                    detail = str(error.get("message", "请求失败。"))
+                    raise NativeError("Codex " + method + "：" + detail, rpc_code=error.get("code"))
                 return message["result"]
             if "method" in message and "id" not in message:
                 self.pending_events.append(message)
@@ -427,11 +416,12 @@ def collect_reasoning(parts, method, params):
 
 
 class NativeCodex:
-    def __init__(self, executable, data_dir, project_memory=None):
+    def __init__(self, executable, data_dir, project_memory=None, *, codex_home=None):
         self.executable = executable
         self.data_dir = data_dir
         self.account_memory_dir = data_dir / "account-memory"
         self.project_memory = project_memory
+        self.codex_home = codex_home or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
         self.connection = None
         self.loaded = set()
         self.models = None
@@ -472,12 +462,43 @@ class NativeCodex:
             raise NativeError("这里绑定的 Codex 项目已变动，请重新连接项目记忆。", 422)
         return source
 
-    def set_skill_roots(self, connection, source):
-        roots = ()
-        if source:
-            folder = Path(source.workspace) / ".agents" / "skills"
-            if folder.is_dir():
-                roots = (str(folder.resolve()),)
+    def desktop_catalog(self):
+        return DesktopProjects(self.connect(), self.codex_home)
+
+    def desktop_projects(self):
+        return {"projects": self.desktop_catalog().list()}
+
+    def desktop_project(self, project_id):
+        catalog = self.desktop_catalog()
+        project = catalog.project(project_id)
+        memory, error = "", ""
+        try:
+            memory = self.project_memory_text(self.project_sources("", project))
+        except NativeError as failure:
+            error = str(failure)
+        return {
+            "project": {"id": project["id"], "name": project["name"]},
+            "chats": catalog.chats(project_id), "memory": memory, "memory_error": error,
+        }
+
+    def desktop_history(self, project_id, thread_id, cursor):
+        catalog = self.desktop_catalog()
+        return catalog.history(catalog.chat(project_id, thread_id), cursor)
+
+    def project_sources(self, selected, desktop=None):
+        if desktop is not None:
+            index = self.codex_home / "memories" / "MEMORY.md"
+            return [CodexProjectMemory(root["path"], desktop["name"], index) for root in desktop["roots"]]
+        source = self.project_source(selected)
+        return [source] if source else []
+
+    @staticmethod
+    def project_memory_text(sources):
+        return "\n\n".join(dict.fromkeys(text for source in sources if (text := source.read())))
+
+    def set_skill_roots(self, connection, sources):
+        folders = (Path(source.workspace) / ".agents" / "skills" for source in sources)
+        roots = tuple(dict.fromkeys(str(folder.resolve()) for folder in folders if folder.is_dir()))
         if roots != self.extra_skill_roots:
             connection.call("skills/extraRoots/set", {"extraRoots": list(roots)})
             self.extra_skill_roots = roots
@@ -496,10 +517,11 @@ class NativeCodex:
                     }
         return catalog
 
-    def skills(self, selected):
-        source = self.project_source(selected)
+    def skills(self, selected, desktop_id=""):
+        desktop = self.desktop_catalog().project(desktop_id) if desktop_id else None
+        sources = self.project_sources(selected, desktop)
         connection = self.connect()
-        self.set_skill_roots(connection, source)
+        self.set_skill_roots(connection, sources)
         catalog = self.skill_catalog(connection, reload=True)
         return {
             "skills": [
@@ -586,23 +608,25 @@ class NativeCodex:
         self.write_state(self.account_memory_dir / (current["id"] + ".json"), {"text": text})
         return {**current, "text": text, "revision": sha256(text.encode("utf-8")).hexdigest(), "configured": True}
 
-    def project_context(self, request):
+    def project_context(self, request, sources):
         context = {}
-        source = self.project_source(request["codex_memory_id"])
-        if source:
-            memory = source.read()
-            if memory:
-                context["codexProjectMemory"] = context_entry(
-                    "Read-only Codex project memory for " + source.name + ":\n" + memory,
-                )
+        memory = self.project_memory_text(sources)
+        if memory:
+            context["codexProjectMemory"] = context_entry(
+                "Read-only Codex project memory for " + sources[0].name + ":\n" + memory,
+            )
         if request["memory"]:
             context["overleafProjectNotes"] = context_entry("Overleaf project notes:\n" + request["memory"])
         return context
 
-    def open_thread(self, connection, request, thread_state, cwd, model, account_id=None):
+    def open_thread(self, connection, request, thread_state, cwd, model, account_id=None, history=None):
+        desktop_id = request.get("desktop_project_id")
+        desktop_scope = [desktop_id, request.get("desktop_thread_id", "")] if desktop_id else None
         if thread_state.exists():
             state = json.loads(thread_state.read_text(encoding="utf-8"))
             thread = state["id"]
+            if state.get("desktop_scope") != desktop_scope:
+                raise NativeError("这个对话绑定的桌面项目已变动，请重新载入该项目。", 409)
             if state.get("account_id") and state["account_id"] != account_id:
                 raise NativeError("这个对话属于另一 ChatGPT 账号。请切回原账号，或新建对话。", 409)
             if state.get("blocked"):
@@ -622,10 +646,23 @@ class NativeCodex:
                 "dynamicTools": OVERLEAF_TOOLS,
             })
             thread = native["thread"]["id"]
+            if history is not None:
+                for messages in history:
+                    items = [
+                        {"type": "message", "role": entry["role"], "content": [
+                            {"type": "input_text" if entry["role"] == "user" else "output_text",
+                             "text": entry["text"]},
+                        ]}
+                        for entry in messages if entry["kind"] != "summary"
+                    ]
+                    if items:
+                        connection.call("thread/inject_items", {"threadId": thread, "items": items})
             items = recorded_messages(request["carry_over"])
             if items:
                 connection.call("thread/inject_items", {"threadId": thread, "items": items})
             state = {"id": thread}
+            if desktop_scope:
+                state["desktop_scope"] = desktop_scope
             if account_id:
                 state["account_id"] = account_id
             self.write_state(thread_state, state)
@@ -652,20 +689,31 @@ class NativeCodex:
         if on_activity is not None:
             on_activity({"progress": ["正在准备本机 Codex 会话。"]})
         connection = self.connect()
-        context = self.project_context(request)
-        self.set_skill_roots(connection, self.project_source(request["codex_memory_id"]))
+        project = sha256(request["project"].encode("utf-8")).hexdigest()
+        directory = self.data_dir / "projects" / project
+        thread_state = directory / (request["conversation"] + ".json")
+        desktop = None
+        history = None
+        desktop_id = request.get("desktop_project_id")
+        if desktop_id:
+            catalog = self.desktop_catalog()
+            desktop = catalog.project(desktop_id)
+            if request.get("desktop_thread_id") and not thread_state.exists():
+                original = catalog.chat(desktop_id, request["desktop_thread_id"])
+                history = catalog.messages_for_continuation(original)
+        sources = self.project_sources(request["codex_memory_id"], desktop)
+        context = self.project_context(request, sources)
+        self.set_skill_roots(connection, sources)
         skills = self.selected_skills(connection, request)
-        memory = self.account_memory() if self.account_memory_dir.is_dir() else None
+        memory = self.account_memory() if desktop_id or self.account_memory_dir.is_dir() else None
         if memory and memory["configured"]:
             text = memory["text"] or "(the user cleared this snapshot)"
             context["importedChatGPTMemory"] = context_entry("Current user-imported account memory:\n" + text)
         model, effort = self.choose_model(request["model"], request["effort"])
-        project = sha256(request["project"].encode("utf-8")).hexdigest()
-        directory = self.data_dir / "projects" / project
         directory.mkdir(parents=True, exist_ok=True)
-        thread_state = directory / (request["conversation"] + ".json")
         connection.pending_events.clear()
-        thread = self.open_thread(connection, request, thread_state, directory, model, memory["id"] if memory else None)
+        thread = self.open_thread(connection, request, thread_state, directory, model,
+                                  memory["id"] if memory else None, history)
         transfer = TurnFiles(
             self.data_dir, request["project"], request["conversation"], request.get("request_id") or str(uuid4()),
         )

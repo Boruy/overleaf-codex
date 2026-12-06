@@ -12,7 +12,8 @@ import shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock, Thread
 
-from overleaf_codex_native import VERSION, CodexProjectMemory, NativeCodex, NativeError
+from overleaf_codex_desktop import PROJECT_ID, THREAD_ID, NativeError, desktop_conversation_id
+from overleaf_codex_native import VERSION, CodexProjectMemory, NativeCodex
 from overleaf_codex_transfer import TransferError, read_attachments
 
 
@@ -28,11 +29,21 @@ ROUTES = (
     "/native/settings", "/native/turn", "/native/turn/start", "/native/turn/status",
     "/native/memory/note", "/native/account-memory", "/native/account-memory/save",
     "/native/skills", "/native/file/download",
+    "/native/desktop/projects", "/native/desktop/project", "/native/desktop/history",
 )
 
 
 def valid(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def desktop_selection(payload, required=False):
+    project = payload.get("desktop_project_id", "")
+    thread = payload.get("desktop_thread_id", "")
+    if ((required or project != "") and not valid(PROJECT_ID, project)
+            or thread != "" and (not project or not valid(THREAD_ID, thread))):
+        raise NativeError("桌面项目或对话标识无效。", 400)
+    return project, thread
 
 
 def read_turn(payload):
@@ -45,6 +56,9 @@ def read_turn(payload):
     memory_id = payload.get("codex_memory_id", "")
     if not all(isinstance(value, str) for value in (model, effort, memory)) or not valid(MEMORY_ID, memory_id):
         raise NativeError("模型设置或项目记忆格式无效。", 400)
+    desktop, desktop_thread = desktop_selection(payload)
+    if desktop and memory_id or desktop_thread and conversation != desktop_conversation_id(desktop, desktop_thread):
+        raise NativeError("桌面项目与当前对话的关联无效。", 400)
     document = payload.get("document")
     if document is not None:
         if not isinstance(document, dict) or not (
@@ -66,6 +80,8 @@ def read_turn(payload):
         "model": model, "effort": effort, "memory": memory, "codex_memory_id": memory_id,
         "document": document, "carry_over": [{key: turn[key] for key in keys} for turn in carry_over],
     }
+    if desktop:
+        result.update(desktop_project_id=desktop, desktop_thread_id=desktop_thread)
     attachments = read_attachments(payload.get("attachments", []))
     if attachments:
         result["attachments"] = attachments
@@ -180,6 +196,14 @@ class BridgeRequest(BaseHTTPRequestHandler):
             raise NativeError("请更新篡改猴脚本并重启原生 Codex 桥接。", 404)
         token = self.headers.get("X-Overleaf-Codex-Token", "")
         if not token.isascii() or not secrets.compare_digest(token, self.server.token):
+            # Windows can reset the socket on close if a small request body
+            # is still unread, hiding the pairing error from the browser.
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if 0 < length <= 16 * 1024:
+                    self.rfile.read(length)
+            except (ValueError, OSError):
+                pass
             raise NativeError("请使用本次启动的配对码重新配对。", 403)
         if self.headers.get_content_type() != "application/json":
             raise NativeError("请求必须是 JSON。", 415)
@@ -210,11 +234,23 @@ class BridgeRequest(BaseHTTPRequestHandler):
         try:
             if self.path == "/native/settings":
                 return self.server.run_native(self.server.native.settings)
+            if self.path == "/native/desktop/projects":
+                return self.server.run_native(self.server.native.desktop_projects)
+            if self.path == "/native/desktop/project":
+                project, _ = desktop_selection(payload, required=True)
+                return self.server.run_native(self.server.native.desktop_project, project)
+            if self.path == "/native/desktop/history":
+                project, thread = desktop_selection(payload, required=True)
+                cursor = payload.get("cursor")
+                if not thread or cursor is not None and (not isinstance(cursor, str) or len(cursor) > 4096):
+                    raise NativeError("桌面对话的分页请求无效。", 400)
+                return self.server.run_native(self.server.native.desktop_history, project, thread, cursor)
             if self.path == "/native/skills":
                 source = payload.get("codex_memory_id", "")
+                desktop, _ = desktop_selection(payload)
                 if not valid(MEMORY_ID, source):
                     raise NativeError("项目技能来源无效。", 400)
-                return self.server.run_native(self.server.native.skills, source)
+                return self.server.run_native(self.server.native.skills, source, desktop)
             if self.path == "/native/account-memory":
                 return {"account": self.server.run_native(self.server.native.account_memory)}
             if self.path == "/native/account-memory/save":

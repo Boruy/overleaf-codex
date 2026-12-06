@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs"))
 from overleaf_codex_bridge import BridgeRequest, BridgeServer
+from overleaf_codex_desktop import desktop_conversation_id
 from overleaf_codex_native import (
     BrowserDocument, CodexProjectMemory, NativeCodex, compaction_flags, connect_native, session_guard,
 )
@@ -404,12 +406,164 @@ def verify_transfer_and_skills(root):
     with_server(native, check)
 
 
+def verify_desktop_import(root):
+    home = root / "desktop-home"
+    memory = home / "memories"
+    memory.mkdir(parents=True)
+    fake_memory(memory)
+    chosen = {"id": "paper-project", "name": "Example project", "roots": [{"path": r"P:\example_paper"}]}
+    nested = {"id": "nested-project", "name": "Nested project", "roots": [{"path": r"P:\example_paper\other"}]}
+
+    def thread(project=None, cwd=r"P:\example_paper", archived=False, history="paginated"):
+        return {"id": str(uuid4()), "projectId": project, "cwd": cwd, "name": "Example chat",
+                "archived": archived, "historyMode": history, "updatedAt": 1}
+
+    direct = thread(chosen["id"], r"P:\worktrees\branch")
+    legacy = thread(cwd=r"P:\example_paper\chapter", history="legacy")
+    moved_in = thread(cwd=r"P:\unrelated", archived=True)
+    excluded = thread(cwd=r"P:\example_paper\other")
+    projectless = thread()
+    same_directory = thread()
+    hidden_account = thread(chosen["id"])
+    desktop_threads = [direct, legacy, moved_in, excluded, projectless, same_directory]
+    session_file = home / "example-session.jsonl"
+    session_file.write_text(json.dumps({"type": "session_meta", "payload": {
+        "id": legacy["id"], "runtime_workspace_roots": [r"P:\example_paper"],
+    }}) + "\n", encoding="utf-8")
+    legacy["path"] = str(session_file)
+    (home / ".codex-global-state.json").write_text(json.dumps({
+        "projectless-thread-ids": [],
+        "app-server-project-id-by-legacy-project-id-by-host": {
+            "local:" + str(home): {"old-paper-project": chosen["id"]},
+        },
+    }), encoding="utf-8")
+    with sqlite3.connect(home / ".codex-global-state.sqlite") as db:
+        db.execute("CREATE TABLE settings(scope, key, value)")
+        db.executemany("INSERT INTO settings VALUES ('global', ?, ?)", [
+            ("projectless-thread-ids", json.dumps([projectless["id"]])),
+            ("thread-project-assignments", json.dumps({
+                moved_in["id"]: {"projectKind": "local", "projectId": "old-paper-project"},
+            })),
+        ])
+    db.close()
+
+    original = [
+        {"type": "userMessage", "content": [{"type": "text", "text": "Original request"}]},
+        {"type": "reasoning", "summary": ["Visible summary"], "content": ["Raw reasoning"]},
+        {"type": "commandExecution", "aggregatedOutput": "Private tool data"},
+        {"type": "agentMessage", "text": "Original answer"},
+    ]
+    fork_id = str(uuid4())
+
+    class DesktopSession:
+        def __init__(self):
+            self.pending_events = deque()
+            self.injected = []
+
+        def call(self, method, params):
+            if method == "project/list":
+                return ({"data": [nested]} if params["cursor"] else {"data": [chosen], "nextCursor": "2"})
+            if method == "thread/list":
+                assert params["currentAccountOnly"] is True
+                data = [entry for entry in desktop_threads if entry["archived"] == params["archived"]
+                        and ("projectId" not in params or entry["projectId"] == params["projectId"])
+                        and ("includedThreadIds" not in params or entry["id"] in params["includedThreadIds"])]
+                offset = int(params.get("cursor") or 0)
+                return {"data": data[offset:offset + 1], "nextCursor": str(offset + 1) if offset + 1 < len(data) else None}
+            if method == "thread/items/list":
+                assert params["threadId"] in {direct["id"], moved_in["id"]}
+                newest_first = params["sortDirection"] == "desc"
+                items = list(reversed(original)) if newest_first else original
+                offset = int(params["cursor"] or 0)
+                return {"data": [{"item": item} for item in items[offset:offset + 2]],
+                        "nextCursor": "2" if offset == 0 else None}
+            if method == "thread/read":
+                assert params["threadId"] == legacy["id"] and params["includeTurns"]
+                return {"thread": {"turns": [{"items": original}]}}
+            if method == "account/read":
+                return {"account": {"type": "chatgpt", "email": "example@example.test"}, "requiresOpenaiAuth": True}
+            if method == "thread/start":
+                assert Path(params["cwd"]).is_relative_to(root)
+                assert params["dynamicTools"][0]["name"] == "read_overleaf_file"
+                return {"thread": {"id": fork_id}}
+            if method == "thread/inject_items":
+                assert params["threadId"] == fork_id
+                self.injected.extend(params["items"])
+                return {}
+            if method == "hooks/list":
+                return {"data": [{"hooks": [{
+                    "source": "sessionFlags", "eventName": "preCompact", "command": "test guard",
+                    "enabled": True, "async": False, "trustStatus": "trusted",
+                }]}]}
+            if method == "turn/start":
+                assert params["threadId"] == fork_id
+                context = params["additionalContext"]["codexProjectMemory"]["value"]
+                assert "approved test name is Demo" in context and "never be attached" not in context
+                turn = {"id": str(uuid4()), "status": "completed"}
+                self.pending_events.append({
+                    "method": "turn/completed", "params": {"threadId": fork_id, "turn": turn},
+                })
+                return {"turn": turn}
+            raise AssertionError(f"Unexpected desktop import method: {method}")
+
+    class DesktopNative(NativeCodex):
+        command = "test guard"
+
+        def connect(self):
+            return session
+
+        def choose_model(self, _model, _effort):
+            return "synthetic", "low"
+
+    session = DesktopSession()
+    native = DesktopNative("unused", root / "desktop-turns", codex_home=home)
+
+    def check(send):
+        assert send("desktop/projects", {}, pair=False)[0] == 403
+        status, result = send("desktop/projects", {})
+        assert status == 200 and [entry["id"] for entry in result["projects"]] == [chosen["id"], nested["id"]]
+        project = {"desktop_project_id": chosen["id"]}
+        status, result = send("desktop/project", project)
+        assert status == 200 and "approved test name is Demo" in result["memory"]
+        assert "never be attached" not in result["memory"]
+        assert {chat["id"]: chat["archived"] for chat in result["chats"]} == {
+            direct["id"]: False, legacy["id"]: False, moved_in["id"]: True,
+        }
+        assert all("cwd" not in chat for chat in result["chats"])
+        for other in (excluded, projectless, same_directory, hidden_account):
+            assert send("desktop/history", {**project, "desktop_thread_id": other["id"]})[0] == 422
+        history = {**project, "desktop_thread_id": direct["id"]}
+        status, latest = send("desktop/history", history)
+        assert status == 200 and latest["messages"] == [
+            {"role": "assistant", "kind": "message", "text": "Original answer"},
+        ]
+        status, older = send("desktop/history", {**history, "cursor": latest["nextCursor"]})
+        assert status == 200 and [entry["text"] for entry in older["messages"]] == ["Original request", "Visible summary"]
+        assert older["nextCursor"] is None
+        status, legacy_page = send("desktop/history", {**project, "desktop_thread_id": legacy["id"]})
+        assert status == 200 and len(legacy_page["messages"]) == 3
+        assert send("desktop/history", {**project, "desktop_thread_id": moved_in["id"]})[0] == 200
+        assert not session.injected
+        request = {**payload(), **history, "conversation": desktop_conversation_id(chosen["id"], direct["id"])}
+        assert send("turn", {**request, "conversation": "wrong-thread"})[0] == 400
+        assert send("turn", request)[0] == 200
+        assert [(item["role"], item["content"][0]["text"]) for item in session.injected] == [
+            ("user", "Original request"), ("assistant", "Original answer"),
+        ]
+        desktop_threads.remove(direct)
+        assert send("desktop/history", history)[0] == 422
+        assert send("turn", request)[0] == 200 and len(session.injected) == 2
+
+    with_server(native, check)
+
+
 def simulated(root):
     sample = fake_memory(root)
     verify_reasoning(root)
     verify_memory_submission(root, sample)
     verify_account_import(root)
     verify_transfer_and_skills(root)
+    verify_desktop_import(root)
     notes = sample.read()
     assert "The approved test name" in notes and "never be attached" not in notes
     document = BrowserDocument({"name": "paper.tex", "text": "introduction\nTest Test\nsummary\n", "writable": True})

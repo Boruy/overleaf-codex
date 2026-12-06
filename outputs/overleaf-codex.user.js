@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Overleaf Codex
 // @namespace    local.overleaf-codex
-// @version      0.6.0
-// @description  在 Overleaf 中创建项目和 Codex 对话，共用导入的 ChatGPT 账号记忆
+// @version      0.7.0
+// @description  在 Overleaf 中使用本机 Codex，载入桌面项目、对话和记忆
 // @match        https://cn.overleaf.com/project/*
 // @match        https://www.overleaf.com/project/*
 // @match        https://overleaf.com/project/*
@@ -27,6 +27,7 @@
   const validPairingCode = /^[a-f0-9]{48}$/;
   const validProjectKey = /^(?:cn\.overleaf\.com|www\.overleaf\.com|overleaf\.com)\/[a-z0-9_-]{1,128}$/i;
   const validConversation = /^[a-z0-9_-]{1,64}$/i;
+  const validDesktopProject = /^[a-z0-9_-]{1,56}$/i;
   const turnPollInterval = 1500;
   const turnWaitLimit = 21 * 60 * 1000;
   const consecutivePollFailures = 6;
@@ -92,8 +93,20 @@
     return GM_getValue(projectMemoryKey(), '');
   }
 
-  function chatGroup(id) {
-    return GM_getValue(chatsPrefix + id, null)?.group || defaultGroup;
+  function desktopGroup(group = activeGroup) {
+    const entry = GM_getValue(groupsPrefix + group, null);
+    return entry?.desktopId ? entry : null;
+  }
+
+  function desktopChat(group = activeGroup, id = activeConversation) {
+    return desktopGroup(group)?.chats.find((chat) => chat.conversation === id);
+  }
+
+  function belongsToGroup(id, group) {
+    const stored = GM_getValue(chatsPrefix + id, null);
+    if (stored) return (stored.group || defaultGroup) === group;
+    if (typeof id === 'string' && id.startsWith('desktop-')) return Boolean(desktopChat(group, id));
+    return group === defaultGroup;
   }
 
   function chatSelectionKey(group) {
@@ -102,8 +115,8 @@
 
   function selectedConversation(group) {
     const id = GM_getValue(chatSelectionKey(group), '');
-    if (typeof id === 'string' && validConversation.test(id) && chatGroup(id) === group) return id;
-    return group === defaultGroup ? 'initial' : '';
+    if (typeof id === 'string' && validConversation.test(id) && belongsToGroup(id, group)) return id;
+    return desktopGroup(group)?.chats[0]?.conversation || (group === defaultGroup ? 'initial' : '');
   }
 
   function registerConversation(group) {
@@ -165,6 +178,7 @@
   }
 
   function pairBridge() {
+    if (desktopBusy) return;
     const code = window.prompt('粘贴启动 Overleaf Codex 的 PowerShell 窗口中显示的配对码。');
     if (code === null) return;
     const token = code.trim().toLowerCase();
@@ -176,11 +190,14 @@
       accountMemory = null;
       accountInput.value = '';
       accountStatus.textContent = '';
-      renderAccountControls();
+      desktopMemorySnapshot = null;
+      desktopHistory = null;
+      renderConversation();
+      renderMemorySource();
     }
     GM_setValue(pairingKey, token);
     status.textContent = '配对码已保存。';
-    connectPanel();
+    connectPanel(true);
     if (accountSettings.open) void syncAccountMemory();
   }
 
@@ -368,6 +385,8 @@
     }
     .sidebar > button { width: 100%; margin-top: 4px; text-align: left; }
     .sidebar h3 { margin: 12px 4px 4px; color: #385448; font-size: 12px; }
+    .desktop-picker { display: grid; gap: 4px; margin-top: 4px; }
+    .desktop-picker select { width: 100%; }
     .nav-list { display: flex; flex-direction: column; gap: 2px; }
     .nav-item {
       display: block; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -425,6 +444,11 @@
   const sidebar = add(layout, 'aside', { className: 'sidebar' });
   add(sidebar, 'h3', { id: 'codex-projects-title', textContent: '项目' });
   const newProject = add(sidebar, 'button', { type: 'button', textContent: '新建项目', title: '给当前 Overleaf 稿件创建对话项目' });
+  const desktopProjects = add(sidebar, 'button', { type: 'button', textContent: '载入桌面项目' });
+  const desktopPicker = add(sidebar, 'div', { className: 'desktop-picker', hidden: true });
+  const desktopSelect = add(desktopPicker, 'select');
+  desktopSelect.setAttribute('aria-label', '选择桌面 Codex 项目');
+  const desktopLoad = add(desktopPicker, 'button', { type: 'button', textContent: '载入', disabled: true });
   const projectList = add(sidebar, 'nav', { className: 'nav-list' });
   projectList.setAttribute('aria-labelledby', 'codex-projects-title');
   add(sidebar, 'h3', { id: 'codex-conversations-title', textContent: '对话' });
@@ -438,6 +462,8 @@
   const nativeMemoryRow = add(settings, 'div', { className: 'row' });
   const memorySource = add(nativeMemoryRow, 'span', { textContent: 'Codex 项目记忆' });
   const memoryLink = add(nativeMemoryRow, 'button', { type: 'button', textContent: '连接' });
+  const desktopMemory = add(settings, 'textarea', { className: 'memory', rows: 4, readOnly: true, hidden: true });
+  desktopMemory.setAttribute('aria-label', '桌面 Codex 项目记忆');
   let shownMemory = readMemory();
   const memoryInput = add(settings, 'textarea', {
     className: 'memory', rows: 3, value: shownMemory,
@@ -507,6 +533,9 @@
   let accountBusy = false;
   let skillBusy = false;
   let skillOptions = [];
+  let desktopBusy = false;
+  let desktopMemorySnapshot = null;
+  let desktopHistory = null;
 
   function renderSidebar(turns) {
     const keys = GM_listValues();
@@ -516,7 +545,7 @@
       const title = item.id === defaultGroup ? item.title : item.title + ' · ' + item.paper.title;
       if (local) {
         const button = add(projectList, 'button', {
-          className: 'nav-item', type: 'button', textContent: item.title, title, disabled: pending,
+          className: 'nav-item', type: 'button', textContent: item.title, title, disabled: pending || desktopBusy,
         });
         button.setAttribute('aria-pressed', String(item.id === activeGroup));
         button.addEventListener('click', () => selectGroup(item.id));
@@ -540,8 +569,9 @@
     const conversations = new Map();
     for (const turn of turns) {
       const id = turn.conversation || 'initial';
-      if (chatGroup(id) !== activeGroup) continue;
-      const first = conversations.get(id) || String(turn.message ?? '').trim().replace(/\s+/g, ' ').slice(0, 160) || '对话';
+      if (!belongsToGroup(id, activeGroup)) continue;
+      const first = conversations.get(id) || GM_getValue(chatsPrefix + id, null)?.title
+        || String(turn.message ?? '').trim().replace(/\s+/g, ' ').slice(0, 160) || '对话';
       conversations.delete(id);
       conversations.set(id, first);
     }
@@ -551,18 +581,21 @@
       const id = key.slice(chatsPrefix.length);
       const entry = GM_getValue(key, null);
       if (validConversation.test(id) && entry?.group === activeGroup && !conversations.has(id)) {
-        emptyChats.push({ id, created: entry.created });
+        emptyChats.push({ id, title: entry.title, created: entry.created });
       }
     }
     emptyChats.sort((left, right) => left.created - right.created);
     for (const [index, chat] of emptyChats.entries()) {
-      conversations.set(chat.id, drafts.get(chat.id)?.trim().slice(0, 160) || '空白对话 ' + (index + 1));
+      conversations.set(chat.id, chat.title || drafts.get(chat.id)?.trim().slice(0, 160) || '空白对话 ' + (index + 1));
+    }
+    for (const chat of [...(desktopGroup()?.chats || [])].reverse()) {
+      conversations.set(chat.conversation, chat.title + (chat.archived ? ' · 已归档' : ''));
     }
     if (!conversations.has(activeConversation)) conversations.set(activeConversation, '当前对话');
     conversationList.replaceChildren();
     for (const [id, title] of Array.from(conversations).reverse()) {
       const button = add(conversationList, 'button', {
-        className: 'nav-item', type: 'button', textContent: title, title, disabled: pending,
+        className: 'nav-item', type: 'button', textContent: title, title, disabled: pending || desktopBusy,
       });
       button.setAttribute('aria-pressed', String(id === activeConversation));
       button.addEventListener('click', () => selectConversation(id));
@@ -574,6 +607,7 @@
     renderSidebar(turns);
     thread.replaceChildren();
     liveActivity = null;
+    renderDesktopHistory();
     const currentTurns = turns.filter((turn) => (turn.conversation || 'initial') === activeConversation);
     for (const [index, turn] of currentTurns.entries()) {
       const user = add(thread, 'p', { className: 'message user', textContent: turn.message });
@@ -610,6 +644,27 @@
       if (turn.outcome) add(thread, 'p', { className: 'outcome', textContent: turn.outcome });
     }
     thread.scrollTop = thread.scrollHeight;
+  }
+
+  function renderDesktopHistory() {
+    if (!desktopChat()) return;
+    const history = desktopHistory?.conversation === activeConversation ? desktopHistory : null;
+    if (!history || history.nextCursor) {
+      const earlier = add(thread, 'button', { type: 'button', disabled: pending,
+        textContent: history ? '加载更早消息' : '读取桌面对话' });
+      earlier.addEventListener('click', () => withDesktopRead((token) => readDesktopHistory(token, Boolean(history))));
+    }
+    for (const entry of history?.messages || []) {
+      if (entry.kind === 'summary') {
+        const summary = add(thread, 'details', { className: 'reasoning' });
+        add(summary, 'summary', { textContent: '推理摘要' });
+        add(summary, 'p', { className: 'reasoning-text', textContent: entry.text });
+      } else {
+        const user = entry.role === 'user';
+        const message = add(thread, 'p', { className: user ? 'message user' : 'message', textContent: entry.text });
+        message.setAttribute('aria-label', user ? '你' : 'Codex');
+      }
+    }
   }
 
   function renderActivity(turn, view) {
@@ -670,14 +725,17 @@
   }
 
   async function openSkills() {
-    if (pending || submittingMemory || accountBusy || skillBusy) return;
+    if (pending || submittingMemory || accountBusy || skillBusy || desktopBusy) return;
     skillBusy = true;
     renderMemorySource();
     status.textContent = '正在读取本机 Codex 技能…';
     try {
       await loadSettings();
       const token = GM_getValue(pairingKey, '');
-      const { skills } = await postNative('skills', { codex_memory_id: GM_getValue(nativeMemoryKey, null)?.id || '' }, token);
+      const desktop = desktopGroup();
+      const scope = desktop ? { desktop_project_id: desktop.desktopId }
+        : { codex_memory_id: GM_getValue(nativeMemoryKey, null)?.id || '' };
+      const { skills } = await postNative('skills', scope, token);
       skillOptions = Array.isArray(skills) ? skills : [];
       skillPicker.replaceChildren();
       add(skillPicker, 'option', { value: '', textContent: '选择技能' });
@@ -762,7 +820,7 @@
       updateContext();
       scopeTimer = setInterval(updateContext, 1000);
       composer.focus();
-      connectPanel();
+      connectPanel(true);
       if (accountSettings.open) void syncAccountMemory();
     }
   }
@@ -783,15 +841,15 @@
 
   function renderAccountControls() {
     accountInput.disabled = accountBusy || !accountMemory;
-    accountSave.disabled = pending || submittingMemory || accountBusy || skillBusy || !accountMemory;
-    send.disabled = pending || submittingMemory || accountBusy || skillBusy;
+    accountSave.disabled = pending || submittingMemory || accountBusy || skillBusy || desktopBusy || !accountMemory;
+    send.disabled = pending || submittingMemory || accountBusy || skillBusy || desktopBusy;
     attach.disabled = pending;
     skillButton.disabled = send.disabled;
     skillPicker.disabled = send.disabled;
   }
 
   async function syncAccountMemory(save = false) {
-    if (pending || submittingMemory || accountBusy || skillBusy || (save && !accountMemory)) return;
+    if (pending || submittingMemory || accountBusy || skillBusy || desktopBusy || (save && !accountMemory)) return;
     const token = GM_getValue(pairingKey, '');
     if (!validPairingCode.test(token)) {
       accountStatus.textContent = '请先配对本机 Codex。';
@@ -852,7 +910,8 @@
     const linked = GM_getValue(nativeMemoryKey, null);
     const token = GM_getValue(pairingKey, '');
     const text = selectedMemory();
-    if (pending || submittingMemory || accountBusy || !linked || getProjectKey() !== project) return;
+    if (pending || submittingMemory || accountBusy || desktopBusy || desktopGroup()
+        || !linked || getProjectKey() !== project) return;
     if (!text) {
       status.textContent = '请先填写想记住的项目要求。';
       return;
@@ -899,13 +958,148 @@
   }
 
   function renderMemorySource() {
+    const desktop = desktopGroup();
     const linked = GM_getValue(nativeMemoryKey, null);
     const source = linked || loadedSettings?.project;
-    memorySource.textContent = source ? '本机 Codex · ' + source.name : '本机 Codex 自动记忆';
+    memorySource.textContent = desktop ? '桌面 Codex · ' + desktop.title
+      : source ? '本机 Codex · ' + source.name : '本机 Codex 自动记忆';
+    const snapshot = desktopMemorySnapshot?.group === activeGroup ? desktopMemorySnapshot : null;
+    desktopMemory.hidden = !desktop;
+    desktopMemory.value = snapshot ? snapshot.text || snapshot.error || '本机尚无这个项目的专属记忆。' : '';
+    desktopMemory.placeholder = desktopBusy ? '正在读取桌面项目记忆…' : '载入桌面项目后显示记忆';
+    memoryLink.hidden = memorySubmit.hidden = Boolean(desktop);
     memoryLink.textContent = linked ? '取消连接' : '连接';
-    memoryLink.disabled = pending || accountBusy || skillBusy;
-    memorySubmit.disabled = pending || submittingMemory || accountBusy || skillBusy || !linked;
+    memoryLink.disabled = pending || accountBusy || skillBusy || desktopBusy;
+    memorySubmit.disabled = pending || submittingMemory || accountBusy || skillBusy || desktopBusy || !linked;
     renderAccountControls();
+    renderNavigationControls();
+  }
+
+  function renderNavigationControls() {
+    const busy = pending || desktopBusy;
+    newProject.disabled = newConversation.disabled = busy;
+    desktopProjects.disabled = desktopSelect.disabled = busy || accountBusy || submittingMemory || skillBusy;
+    desktopLoad.disabled = desktopSelect.disabled || !desktopSelect.value;
+    pair.disabled = desktopBusy;
+    for (const container of [projectList, conversationList]) {
+      for (const button of container.children) {
+        if (button.tagName === 'BUTTON') button.disabled = busy;
+      }
+    }
+  }
+
+  async function withDesktopRead(action) {
+    if (pending || desktopBusy || accountBusy || submittingMemory || skillBusy) return;
+    const token = GM_getValue(pairingKey, '');
+    if (!validPairingCode.test(token)) {
+      status.textContent = '请先配对本机 Codex。';
+      return;
+    }
+    desktopBusy = true;
+    renderMemorySource();
+    try {
+      await loadSettings();
+      await action(token);
+    } catch (error) {
+      showConnectionError(error);
+    } finally {
+      desktopBusy = false;
+      renderMemorySource();
+    }
+  }
+
+  function checkDesktopScope(token) {
+    if (getProjectKey() !== project || token !== GM_getValue(pairingKey, '')) {
+      throw new Error('Overleaf 项目或配对码已切换，请重试。');
+    }
+  }
+
+  function openDesktopProjects() {
+    if (!desktopPicker.hidden) {
+      desktopPicker.hidden = true;
+      return;
+    }
+    return withDesktopRead(async (token) => {
+      status.textContent = '正在读取桌面 Codex 项目…';
+      const { projects } = await postNative('desktop/projects', {}, token);
+      checkDesktopScope(token);
+      desktopSelect.replaceChildren();
+      add(desktopSelect, 'option', { value: '', textContent: '选择项目' });
+      for (const entry of projects) {
+        if (validDesktopProject.test(entry.id)) {
+          add(desktopSelect, 'option', { value: entry.id, textContent: entry.name });
+        }
+      }
+      desktopSelect.value = '';
+      desktopPicker.hidden = desktopSelect.children.length < 2;
+      status.textContent = desktopPicker.hidden ? '本机 Codex 尚无可载入的项目。' : '';
+      if (!desktopPicker.hidden) desktopSelect.focus();
+    });
+  }
+
+  async function readDesktopProject(id, token) {
+    const result = await postNative('desktop/project', { desktop_project_id: id }, token);
+    checkDesktopScope(token);
+    if (result.project?.id !== id || typeof result.project.name !== 'string' || !Array.isArray(result.chats)) {
+      throw new Error('本机 Codex 返回了无效的项目数据。');
+    }
+    const group = 'desktop-' + id;
+    const previous = desktopGroup(group);
+    GM_setValue(groupsPrefix + group, {
+      title: result.project.name, created: previous?.created || Date.now(), desktopId: id, chats: result.chats,
+    });
+    desktopMemorySnapshot = { group, text: result.memory || '', error: result.memory_error || '' };
+    return group;
+  }
+
+  function openImportedGroup(group) {
+    if (activeGroup !== group) {
+      selectGroup(group, false);
+      return;
+    }
+    if (!belongsToGroup(activeConversation, group)) {
+      const conversation = selectedConversation(group) || registerConversation(group);
+      GM_setValue(chatSelectionKey(group), conversation);
+      showConversation(conversation, false);
+    } else {
+      renderConversation();
+    }
+  }
+
+  function importDesktopProject() {
+    const id = desktopSelect.value;
+    if (!validDesktopProject.test(id)) return;
+    return withDesktopRead(async (token) => {
+      status.textContent = '正在载入桌面项目及其对话…';
+      const group = await readDesktopProject(id, token);
+      openImportedGroup(group);
+      if (activeGroup !== group) return;
+      desktopPicker.hidden = true;
+      settings.open = true;
+      await readDesktopHistory(token);
+      const entry = desktopGroup();
+      status.textContent = '已载入「' + entry.title + '」，共 ' + entry.chats.length + ' 条桌面对话。';
+    });
+  }
+
+  async function readDesktopHistory(token, older = false) {
+    const desktop = desktopGroup();
+    const conversation = activeConversation;
+    const chat = desktop?.chats.find((entry) => entry.conversation === conversation);
+    if (!chat) return;
+    const previous = desktopHistory?.conversation === conversation ? desktopHistory : null;
+    const cursor = older ? previous?.nextCursor : null;
+    if (older && !cursor) return;
+    const { messages, nextCursor } = await postNative('desktop/history', {
+      desktop_project_id: desktop.desktopId, desktop_thread_id: chat.id, cursor,
+    }, token);
+    checkDesktopScope(token);
+    if (activeConversation !== conversation) return;
+    if (!Array.isArray(messages)) throw new Error('本机 Codex 返回了无效的对话历史。');
+    desktopHistory = { conversation, messages: older ? [...messages, ...previous.messages] : messages, nextCursor };
+    const distanceFromBottom = thread.scrollHeight - thread.scrollTop;
+    renderConversation();
+    if (older) thread.scrollTop = Math.max(0, thread.scrollHeight - distanceFromBottom);
   }
 
   function loadSettings() {
@@ -956,10 +1150,23 @@
     }
   }
 
-  function connectPanel() {
+  function connectPanel(refreshDesktop = false) {
     const token = GM_getValue(pairingKey, '');
-    if (pending || !validPairingCode.test(token)) return;
-    if (!recoverPendingTurn(token)) void loadSettings().catch(showConnectionError);
+    if (pending || desktopBusy || !validPairingCode.test(token) || recoverPendingTurn(token)) return;
+    const desktop = desktopGroup();
+    if (desktop) {
+      void withDesktopRead(async (pairedToken) => {
+        if (refreshDesktop || desktopMemorySnapshot?.group !== activeGroup) {
+          desktopHistory = null;
+          renderConversation();
+          const group = await readDesktopProject(desktop.desktopId, pairedToken);
+          openImportedGroup(group);
+        }
+        await readDesktopHistory(pairedToken);
+      });
+    } else {
+      void loadSettings().catch(showConnectionError);
+    }
   }
 
   function recoverPendingTurn(token) {
@@ -1021,12 +1228,13 @@
       else turn = current;
     } finally {
       saveTurnResult(key, turn);
-      void loadSettings().catch(showConnectionError);
+      if (desktopGroup() && !turn.awaiting) connectPanel(true);
+      else void loadSettings().catch(showConnectionError);
     }
   }
 
   async function sendMessage() {
-    if (pending || submittingMemory || accountBusy || skillBusy) return;
+    if (pending || submittingMemory || accountBusy || skillBusy || desktopBusy) return;
     const draft = composer.value;
     if (draft.trim() === '/skills') {
       composer.value = '';
@@ -1078,11 +1286,12 @@
     const carryOver = alreadyStarted ? [] : allTurns().filter(
       (item) => !item.native && (item.conversation || 'initial') === conversation,
     );
+    const desktop = desktopGroup();
     const payload = {
       project, conversation, request_id: requestId,
       message: turn.message,
       memory: readMemory(),
-      codex_memory_id: GM_getValue(nativeMemoryKey, null)?.id || '',
+      codex_memory_id: desktop ? '' : GM_getValue(nativeMemoryKey, null)?.id || '',
       model: modelSelect.value,
       effort: effortSelect.value,
       carry_over: carryOver,
@@ -1092,10 +1301,19 @@
         writable: file.writable,
       } : null,
     };
+    if (desktop) payload.desktop_project_id = desktop.desktopId;
+    const imported = desktopChat();
+    const sourceThread = imported?.id || GM_getValue(chatsPrefix + conversation, null)?.desktopThreadId;
+    if (sourceThread) payload.desktop_thread_id = sourceThread;
     if (attachments.length) payload.attachments = attachments;
     if (skills.length) payload.skill_ids = skills.map(({ id }) => id);
     const turnKey = turnPrefix + Date.now() + '-' + requestId;
     try {
+      if (imported && !GM_getValue(chatsPrefix + conversation, null)) {
+        GM_setValue(chatsPrefix + conversation, {
+          group: activeGroup, created: Date.now(), title: imported.title, desktopThreadId: imported.id,
+        });
+      }
       GM_setValue(turnKey, turn);
     } catch {
       status.textContent = '本地对话记录写入失败，草稿仍在输入框。';
@@ -1129,12 +1347,6 @@
 
   function setPending(value) {
     pending = value;
-    newProject.disabled = value;
-    newConversation.disabled = value;
-    for (const button of projectList.children) {
-      if (button.tagName === 'BUTTON') button.disabled = value;
-    }
-    for (const button of conversationList.children) button.disabled = value;
     renderModelControls();
     renderMemorySource();
     renderMaterials();
@@ -1146,7 +1358,8 @@
   }
 
   function selectConversation(id) {
-    if (pending || id === activeConversation || chatGroup(id) !== activeGroup || getProjectKey() !== project) return;
+    if (pending || desktopBusy || id === activeConversation || !belongsToGroup(id, activeGroup)
+        || getProjectKey() !== project) return;
     try {
       GM_setValue(chatSelectionKey(activeGroup), id);
     } catch {
@@ -1156,20 +1369,21 @@
     showConversation(id);
   }
 
-  function showConversation(id) {
+  function showConversation(id, connect = true, refreshDesktop = false) {
     if (composer.value.trim()) drafts.set(activeConversation, composer.value);
     else drafts.delete(activeConversation);
     activeConversation = id;
+    desktopHistory = null;
     composer.value = drafts.get(id) || '';
     status.textContent = '';
     renderConversation();
     renderMaterials();
     composer.focus();
-    connectPanel();
+    if (connect) connectPanel(refreshDesktop);
   }
 
-  function selectGroup(id) {
-    if (pending || id === activeGroup || getProjectKey() !== project) return;
+  function selectGroup(id, connect = true) {
+    if (pending || (desktopBusy && connect) || id === activeGroup || getProjectKey() !== project) return;
     let conversation = selectedConversation(id);
     try {
       if (!conversation) {
@@ -1190,11 +1404,13 @@
     const draft = projectNoteDrafts.get(id);
     shownMemory = draft?.saved ?? readMemory();
     memoryInput.value = draft?.value ?? shownMemory;
-    showConversation(conversation);
+    skillPicker.hidden = true;
+    renderMemorySource();
+    showConversation(conversation, connect, true);
   }
 
   function createProject() {
-    if (pending || getProjectKey() !== project) return;
+    if (pending || desktopBusy || getProjectKey() !== project) return;
     const title = window.prompt('给当前 Overleaf 稿件新建一个对话项目。请输入项目名称。')?.trim();
     if (!title) return;
     if (title.length > 80) {
@@ -1211,7 +1427,7 @@
   }
 
   function createConversation() {
-    if (pending || getProjectKey() !== project) return;
+    if (pending || desktopBusy || getProjectKey() !== project) return;
     try {
       selectConversation(registerConversation(activeGroup));
     } catch {
@@ -1223,6 +1439,9 @@
   launcher.addEventListener('click', () => togglePanel(panel.hidden));
   pair.addEventListener('click', pairBridge);
   newProject.addEventListener('click', createProject);
+  desktopProjects.addEventListener('click', openDesktopProjects);
+  desktopSelect.addEventListener('change', renderNavigationControls);
+  desktopLoad.addEventListener('click', importDesktopProject);
   newConversation.addEventListener('click', createConversation);
   attach.addEventListener('click', () => attachmentInput.click());
   attachmentInput.addEventListener('change', () => {

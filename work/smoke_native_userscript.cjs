@@ -394,6 +394,76 @@ async function finishRunningTurn(app, result) {
   assert.equal(restored.downloads[0].name, 'result.txt');
   assert.equal(await restored.downloads[0].blob.text(), 'abc');
   assert.equal([...values.values()].some((value) => JSON.stringify(value).includes('QUJD')), false);
+
+  const desktop = openProject('desktop-import');
+  await desktop.deliver(settingsResult);
+  const desktopProject = { id: 'example-desktop', name: 'Example desktop project' };
+  const desktopChats = [
+    { id: randomUUID(), conversation: 'desktop-' + '1'.repeat(48), title: 'Recent desktop chat', archived: false },
+    { id: randomUUID(), conversation: 'desktop-' + '2'.repeat(48), title: 'Archived desktop chat', archived: true },
+  ];
+  const projectSnapshot = { project: desktopProject, chats: desktopChats, memory: 'Desktop-only project memory' };
+  const openPicker = desktop.named('载入桌面项目').fire('click');
+  await tick();
+  assert.match(desktop.requests.at(-1).url, /desktop\/projects$/);
+  await desktop.deliver({ projects: [desktopProject] });
+  await openPicker;
+  const picker = desktop.aria('选择桌面 Codex 项目');
+  picker.value = desktopProject.id;
+  picker.fire('change');
+  const importProject = desktop.named('载入').fire('click');
+  await tick();
+  assert.match(desktop.requests.at(-1).url, /desktop\/project$/);
+  assert.deepEqual(JSON.parse(desktop.requests.at(-1).data), { desktop_project_id: desktopProject.id });
+  await desktop.deliver(projectSnapshot);
+  assert.match(desktop.requests.at(-1).url, /desktop\/history$/);
+  assert.equal(JSON.parse(desktop.requests.at(-1).data).desktop_thread_id, desktopChats[0].id);
+  await desktop.deliver({
+    messages: [{ role: 'assistant', kind: 'message', text: 'Most recent original answer' }], nextCursor: 'earlier',
+  });
+  await importProject;
+  assert.equal(desktop.aria('桌面 Codex 项目记忆').value, projectSnapshot.memory);
+  assert.ok(desktop.named('Example desktop project'));
+  assert.ok(desktop.named('Archived desktop chat · 已归档'));
+  assert.ok(desktop.named('Most recent original answer'));
+  const loadEarlier = desktop.named('加载更早消息').fire('click');
+  await tick();
+  assert.equal(JSON.parse(desktop.requests.at(-1).data).cursor, 'earlier');
+  await desktop.deliver({
+    messages: [{ role: 'user', kind: 'message', text: 'First original question' }], nextCursor: null,
+  });
+  await loadEarlier;
+  assert.ok(desktop.named('First original question'));
+  assert.ok(desktop.named('Most recent original answer'));
+
+  const continuation = await desktop.start('Continue this imported chat.');
+  const importBody = JSON.parse(continuation.request.data);
+  assert.equal(importBody.desktop_project_id, desktopProject.id);
+  assert.equal(importBody.desktop_thread_id, desktopChats[0].id);
+  assert.equal(importBody.conversation, desktopChats[0].conversation);
+  assert.equal(importBody.codex_memory_id, '');
+  assert.deepEqual(importBody.carry_over, []);
+  await finishRunningTurn(desktop, { reply: 'A local follow-up', updated: null, note: '' });
+  await continuation.done;
+
+  const reopenedDesktop = openProject('desktop-import');
+  await reopenedDesktop.deliver(settingsResult);
+  assert.match(reopenedDesktop.requests.at(-1).url, /desktop\/project$/);
+  await reopenedDesktop.deliver({ ...projectSnapshot, memory: 'Updated desktop project memory' });
+  await reopenedDesktop.deliver({
+    messages: [{ role: 'assistant', kind: 'message', text: 'Most recent original answer' }], nextCursor: null,
+  });
+  assert.equal(reopenedDesktop.aria('桌面 Codex 项目记忆').value, 'Updated desktop project memory');
+  assert.ok(reopenedDesktop.named('A local follow-up'));
+  reopenedDesktop.named('Archived desktop chat · 已归档').fire('click');
+  await tick();
+  assert.equal(JSON.parse(reopenedDesktop.requests.at(-1).data).desktop_thread_id, desktopChats[1].id);
+  await reopenedDesktop.deliver({
+    messages: [{ role: 'user', kind: 'message', text: 'Archived original question' }], nextCursor: null,
+  });
+  assert.ok(reopenedDesktop.named('Archived original question'));
+  assert.equal([...values.values()].some((value) => /desktop project memory|original answer/i.test(JSON.stringify(value))), false);
+  console.log('Verified desktop project import, archived chats, history pages, scope and automatic memory reload.');
   console.log('Verified file upload/download, skill selection, durable projects and conversations, progress and safe writeback.');
 })().catch((error) => {
   console.error(error);
